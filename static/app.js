@@ -1,5 +1,6 @@
 function confirmClose(){return confirm('Закрыть текущую кассовую смену? Новая смена автоматически открыта не будет.')}
 function showTab(name){document.querySelectorAll('[data-tab]').forEach(x=>x.hidden=x.dataset.tab!==name);document.querySelectorAll('[data-tab-btn]').forEach(x=>x.classList.toggle('active',x.dataset.tabBtn===name))}
+function filterShiftHistory(filter){let visible=0;document.querySelectorAll('[data-shift-row]').forEach(row=>{const show=filter==='all'||row.dataset.event===filter||row.dataset.source===filter;row.hidden=!show;if(show)visible++});document.querySelectorAll('[data-shift-filter]').forEach(x=>x.classList.toggle('active',x.dataset.shiftFilter===filter));const empty=document.querySelector('[data-filter-empty]');if(empty)empty.hidden=visible!==0}
 
 const liveClock={kkt:null,control:null,receivedAt:0,connected:false,drift:null};
 const moscowFormatter=new Intl.DateTimeFormat('ru-RU',{timeZone:'Europe/Moscow',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});

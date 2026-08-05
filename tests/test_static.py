@@ -22,6 +22,13 @@ assert 'if not cmd.startswith("/")' in text
 assert 'elif cmd == "/help"' in text
 assert 'monitor_shift_transition' in text
 assert 'shift_monitor_state' in text
+assert 'shift_history' in text
+assert 'add_shift_history' in text
+assert 'shift_history_csv' in text
+history_template = (root / 'templates/history.html').read_text()
+assert 'data-shift-row' in history_template
+assert 'Открытия' in history_template
+assert 'Закрытия' in history_template
 catalog_text = (root / 'alert_catalog.py').read_text()
 assert '"shift_opened"' in catalog_text
 assert '"shift_closed"' in catalog_text

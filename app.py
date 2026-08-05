@@ -107,6 +107,18 @@ def init_db():
             kkt_time TEXT,
             observed_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS shift_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            detected_at TEXT NOT NULL,
+            kkt_time TEXT,
+            event_type TEXT NOT NULL,
+            source TEXT NOT NULL,
+            session_number INTEGER,
+            previous_state INTEGER,
+            new_state INTEGER,
+            message TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_shift_history_detected ON shift_history(detected_at DESC);
         """)
         if not conn.execute("SELECT 1 FROM users WHERE username='admin'").fetchone():
             conn.execute(
@@ -129,6 +141,12 @@ def init_db():
                 merged_rules[key].update(value)
         conn.execute("UPDATE settings SET value=? WHERE key='alert_rules_json'",
                      (json.dumps(merged_rules, ensure_ascii=False),))
+        if conn.execute("SELECT COUNT(*) FROM shift_history").fetchone()[0] == 0:
+            conn.execute("""INSERT INTO shift_history
+                (detected_at,kkt_time,event_type,source,session_number,previous_state,new_state,message)
+                SELECT created_at,kkt_date,'closed',source,session_number,NULL,1,
+                       'Импортировано из истории команд закрытия'
+                FROM executions WHERE status='success' ORDER BY id""")
 
 
 def settings():
@@ -198,6 +216,17 @@ def set_setting(key, value):
         conn.execute("UPDATE settings SET value=? WHERE key=?", (str(value), key))
 
 
+def add_shift_history(event_type, source, session_number, kkt_time,
+                      previous_state=None, new_state=None, message=None):
+    with db() as conn:
+        conn.execute("""INSERT INTO shift_history
+            (detected_at,kkt_time,event_type,source,session_number,previous_state,new_state,message)
+            VALUES(?,?,?,?,?,?,?,?)""",
+            (datetime.now().isoformat(timespec="seconds"), kkt_time, event_type, source,
+             session_number, previous_state, new_state, message))
+        conn.execute("DELETE FROM shift_history WHERE id NOT IN (SELECT id FROM shift_history ORDER BY id DESC LIMIT 10000)")
+
+
 def monitor_shift_transition(result, emit=True):
     info = result.get("Info") or {}
     state = info.get("SessionState")
@@ -220,13 +249,20 @@ def monitor_shift_transition(result, emit=True):
     closed = state == 1 and previous_state in (2, 3)
     if opened:
         text = f"Смена №{session_number or '—'}\nВремя ККТ: {(kkt_time or '—').replace('T', ' ')}"
+        add_shift_history("opened", "external", session_number, kkt_time,
+                          previous_state, state, "Смена открыта вне KKM Control")
         add_event("info", "shift_opened", "Кассовая смена открыта",
                   {"session": session_number, "kkt_time": kkt_time})
         notify("shift_opened", "INFO", "🟢 Кассовая смена открыта", text, True, True)
+    elif state == 3 and previous_state == 2:
+        add_shift_history("expired", "external", session_number, kkt_time,
+                          previous_state, state, "Кассовая смена истекла")
     elif closed:
         text = (f"Смена №{previous_number or session_number or '—'}\n"
                 f"Время ККТ: {(kkt_time or '—').replace('T', ' ')}\n"
                 "Закрытие обнаружено по изменению SessionState")
+        add_shift_history("closed", "external", previous_number or session_number, kkt_time,
+                          previous_state, state, "Смена закрыта вне KKM Control")
         add_event("info", "shift_closed", "Кассовая смена закрыта",
                   {"session": previous_number or session_number, "kkt_time": kkt_time})
         notify("shift_closed", "INFO", "🔵 Кассовая смена закрыта", text, True, True)
@@ -283,9 +319,15 @@ def process_telegram_commands():
                     f'Автоматизация: {"включена" if cfg.get("auto_close")=="1" else "выключена"}')
             elif cmd == "/history":
                 with db() as conn:
-                    rows = conn.execute("SELECT created_at,status,session_number,message FROM executions ORDER BY id DESC LIMIT 5").fetchall()
-                lines = [f'• {r[0].replace("T", " ")} — смена №{r[2] or "—"} — {"✅" if r[1]=="success" else "🔴"} {r[3]}' for r in rows]
-                telegram_reply(cfg, chat_id, "📚 ПОСЛЕДНИЕ ЗАКРЫТИЯ\n\n" + ("\n".join(lines) or "Записей пока нет"))
+                    rows = conn.execute("SELECT * FROM shift_history ORDER BY id DESC LIMIT 8").fetchall()
+                event_labels = {"opened": ("🟢", "открыта"), "closed": ("🔵", "закрыта"), "expired": ("🔴", "истекла")}
+                source_labels = {"external": "вне KKM Control", "automatic": "автоматически", "manual": "через веб", "telegram": "через Telegram"}
+                lines = []
+                for row in rows:
+                    icon, action = event_labels.get(row["event_type"], ("•", row["event_type"]))
+                    moment = (row["kkt_time"] or row["detected_at"]).replace("T", " ")
+                    lines.append(f'{icon} {moment} — смена №{row["session_number"] or "—"} {action}\n   Источник: {source_labels.get(row["source"], row["source"])}')
+                telegram_reply(cfg, chat_id, "📚 ИСТОРИЯ СМЕН\n\n" + ("\n\n".join(lines) or "Записей пока нет"))
             elif cmd == "/schedule":
                 if len(parts) == 1:
                     telegram_reply(cfg, chat_id, f'⏱ Автозакрытие: {cfg.get("close_time", "—")}\nИзменить: /schedule HH:MM:SS')
@@ -460,6 +502,10 @@ def close_shift(source="manual"):
         return False, "Закрытие смены уже выполняется", {"Status": 1}
     try:
         cfg = settings()
+        before_data = runtime.get("data") or {}
+        before_info = before_data.get("Info") or {}
+        before_session = before_data.get("SessionNumber")
+        previous_state = before_info.get("SessionState")
         cid = command_id()
         payload = {"Command": "CloseShift", **device_selector(cfg),
                    "CashierName": cfg["cashier_name"], "CashierVATIN": cfg["cashier_vatin"],
@@ -482,9 +528,11 @@ def close_shift(source="manual"):
         session_no = result.get("SessionNumber")
         message = "Смена закрыта" if ok else (result.get("Error") or f'Status {result.get("Status")}')
         kkt_date = None
+        completed_kkt_time = None
         try:
             current = refresh_status(False)
-            kkt_date = ((current.get("Info") or {}).get("DateTimeKKT") or "")[:10] or None
+            completed_kkt_time = (current.get("Info") or {}).get("DateTimeKKT")
+            kkt_date = (completed_kkt_time or "")[:10] or None
             if ok and (current.get("Info") or {}).get("SessionState") != 1:
                 ok, message = False, "Команда выполнена, но закрытие смены не подтверждено"
         except Exception:
@@ -498,6 +546,9 @@ def close_shift(source="manual"):
                           json.dumps(result, ensure_ascii=False)))
         add_event("success" if ok else "error", "close_shift", message,
                   {"source": source, "session": session_no, "command_id": cid})
+        if ok:
+            add_shift_history("closed", source, before_session or session_no, completed_kkt_time,
+                              previous_state, 1, f"Смена закрыта: {source}")
         if ok and cfg.get("notify_close_success") == "1":
             notify(f"close_success_{kkt_date or datetime.now().date()}", "INFO", "✅ Кассовая смена закрыта",
                    f"Смена: №{session_no or '—'}\nИсточник: {source}\nПечать отчёта: {'нет' if cfg['not_print']=='1' else 'да'}", True, True)
@@ -642,10 +693,24 @@ def create_app():
     @login_required
     def history():
         with db() as conn:
+            shifts = conn.execute("SELECT * FROM shift_history ORDER BY id DESC LIMIT 1000").fetchall()
             executions = conn.execute("SELECT * FROM executions ORDER BY id DESC LIMIT 500").fetchall()
             events = conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT 500").fetchall()
             notifications = conn.execute("SELECT * FROM notifications ORDER BY id DESC LIMIT 500").fetchall()
-        return render_template("history.html", executions=executions, events=events, notifications=notifications)
+        return render_template("history.html", shifts=shifts, executions=executions,
+                               events=events, notifications=notifications)
+
+    @app.route("/shift-history.csv")
+    @login_required
+    def shift_history_csv():
+        out = io.StringIO(); writer = csv.writer(out)
+        writer.writerow(["Обнаружено", "Время ККТ", "Событие", "Источник", "Смена", "Предыдущее состояние", "Новое состояние", "Сообщение"])
+        with db() as conn:
+            for r in conn.execute("SELECT * FROM shift_history ORDER BY id DESC"):
+                writer.writerow([r["detected_at"], r["kkt_time"], r["event_type"], r["source"],
+                                 r["session_number"], r["previous_state"], r["new_state"], r["message"]])
+        return Response("\ufeff" + out.getvalue(), mimetype="text/csv",
+                        headers={"Content-Disposition": "attachment; filename=kkm-shifts.csv"})
 
     @app.route("/history.csv")
     @login_required
