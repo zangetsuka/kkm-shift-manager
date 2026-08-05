@@ -18,6 +18,13 @@ assert (root / 'alerts.py').exists()
 assert (root / 'alert_catalog.py').exists()
 assert 'alert_rules_json' in text
 assert '/help' in text
+assert 'if not cmd.startswith("/")' in text
+assert 'elif cmd == "/help"' in text
+assert 'monitor_shift_transition' in text
+assert 'shift_monitor_state' in text
+catalog_text = (root / 'alert_catalog.py').read_text()
+assert '"shift_opened"' in catalog_text
+assert '"shift_closed"' in catalog_text
 assert 'control_epoch_ms' in text
 assert 'kkt_epoch_ms' in text
 alerts_text = (root / 'alerts.py').read_text()

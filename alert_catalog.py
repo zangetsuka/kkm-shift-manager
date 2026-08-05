@@ -1,4 +1,18 @@
 ALERT_CATALOG = {
+    "shift_opened": {
+        "title": "Открытие кассовой смены",
+        "level": "INFO",
+        "description": "Переход SessionState из закрытого состояния в открытое",
+        "telegram": True,
+        "email": False,
+    },
+    "shift_closed": {
+        "title": "Закрытие кассовой смены",
+        "level": "INFO",
+        "description": "Переход SessionState из открытого состояния в закрытое",
+        "telegram": True,
+        "email": False,
+    },
     "close_success": {
         "title": "Успешное закрытие смены",
         "level": "INFO",

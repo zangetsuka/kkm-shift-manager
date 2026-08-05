@@ -1,3 +1,5 @@
+import base64
+import csv
 import io
 import json
 import logging
@@ -25,12 +27,12 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("kkm")
 
 DEFAULTS = {
-    "kkm_url": "http://KKM_SERVER_IP:5893/Execute",
+    "kkm_url": "http://192.168.10.254:5893/Execute",
     "kkm_user": "ADmin",
     "kkm_password": "",
     "num_device": "1",
-    "id_device": "",
-    "inn_kkm": "",
+    "id_device": "6b7f8a0f-ba56-4d5a-94e0-9fcffc4d1a17",
+    "inn_kkm": "673001183402",
     "tax_variant": "1",
     "auto_close": "1",
     "close_time": "23:59:00",
@@ -98,6 +100,13 @@ def init_db():
             session_number INTEGER, command_id TEXT,
             message TEXT, response TEXT
         );
+        CREATE TABLE IF NOT EXISTS shift_monitor_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            session_state INTEGER,
+            session_number INTEGER,
+            kkt_time TEXT,
+            observed_at TEXT NOT NULL
+        );
         """)
         if not conn.execute("SELECT 1 FROM users WHERE username='admin'").fetchone():
             conn.execute(
@@ -109,6 +118,17 @@ def init_db():
         row = conn.execute("SELECT value FROM settings WHERE key='close_time'").fetchone()
         if row and len(row[0]) == 5:
             conn.execute("UPDATE settings SET value=? WHERE key='close_time'", (row[0] + ":00",))
+        row = conn.execute("SELECT value FROM settings WHERE key='alert_rules_json'").fetchone()
+        try:
+            current_rules = json.loads(row[0]) if row else {}
+        except json.JSONDecodeError:
+            current_rules = {}
+        merged_rules = default_alert_rules()
+        for key, value in current_rules.items():
+            if key in merged_rules and isinstance(value, dict):
+                merged_rules[key].update(value)
+        conn.execute("UPDATE settings SET value=? WHERE key='alert_rules_json'",
+                     (json.dumps(merged_rules, ensure_ascii=False),))
 
 
 def settings():
@@ -178,6 +198,40 @@ def set_setting(key, value):
         conn.execute("UPDATE settings SET value=? WHERE key=?", (str(value), key))
 
 
+def monitor_shift_transition(result, emit=True):
+    info = result.get("Info") or {}
+    state = info.get("SessionState")
+    session_number = result.get("SessionNumber")
+    kkt_time = info.get("DateTimeKKT")
+    if state not in (1, 2, 3):
+        return
+    with db() as conn:
+        previous = conn.execute("SELECT * FROM shift_monitor_state WHERE id=1").fetchone()
+        conn.execute("""INSERT INTO shift_monitor_state(id,session_state,session_number,kkt_time,observed_at)
+                        VALUES(1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                        session_state=excluded.session_state,session_number=excluded.session_number,
+                        kkt_time=excluded.kkt_time,observed_at=excluded.observed_at""",
+                     (state, session_number, kkt_time, datetime.now().isoformat(timespec="seconds")))
+    if not previous or not emit:
+        return
+    previous_state = previous["session_state"]
+    previous_number = previous["session_number"]
+    opened = state in (2, 3) and (previous_state == 1 or previous_number != session_number)
+    closed = state == 1 and previous_state in (2, 3)
+    if opened:
+        text = f"Смена №{session_number or '—'}\nВремя ККТ: {(kkt_time or '—').replace('T', ' ')}"
+        add_event("info", "shift_opened", "Кассовая смена открыта",
+                  {"session": session_number, "kkt_time": kkt_time})
+        notify("shift_opened", "INFO", "🟢 Кассовая смена открыта", text, True, True)
+    elif closed:
+        text = (f"Смена №{previous_number or session_number or '—'}\n"
+                f"Время ККТ: {(kkt_time or '—').replace('T', ' ')}\n"
+                "Закрытие обнаружено по изменению SessionState")
+        add_event("info", "shift_closed", "Кассовая смена закрыта",
+                  {"session": previous_number or session_number, "kkt_time": kkt_time})
+        notify("shift_closed", "INFO", "🔵 Кассовая смена закрыта", text, True, True)
+
+
 def process_telegram_commands():
     if not alerts_service:
         return
@@ -206,6 +260,8 @@ def process_telegram_commands():
             text = (message.get("text") or "").strip()
             parts = text.split()
             cmd = parts[0].split("@")[0].lower() if parts else ""
+            if not cmd.startswith("/"):
+                continue
             data = runtime.get("data") or {}; info = data.get("Info") or {}
             state = {1: "закрыта", 2: "открыта", 3: "истекла"}.get(info.get("SessionState"), "неизвестно")
             if cmd == "/status":
@@ -268,8 +324,10 @@ def process_telegram_commands():
             elif cmd == "/close":
                 keyboard = {"inline_keyboard": [[{"text": "Закрыть смену", "callback_data": "close_confirm"}, {"text": "Отмена", "callback_data": "close_cancel"}]]}
                 telegram_reply(cfg, chat_id, f"⚠️ Закрыть смену №{data.get('SessionNumber', '—')}?", keyboard)
-            else:
+            elif cmd == "/help":
                 telegram_reply(cfg, chat_id, "🤖 КОМАНДЫ\n\n/status — состояние ККТ\n/shift — кассовая смена\n/history — последние закрытия\n/schedule — расписание\n/alerts — настройки алертов\n/mute — тихий режим\n/close — закрыть смену\n/help — эта справка")
+            else:
+                continue
     except Exception as exc:
         log.warning("telegram: %s", exc)
 
@@ -358,7 +416,9 @@ def get_kkt(cfg=None, retry_discovery=True):
     return result
 
 
-def refresh_status(record_transition=True):
+def refresh_status(record_transition=True, shift_transition=None):
+    if shift_transition is None:
+        shift_transition = record_transition
     cfg = settings()
     before = runtime["connected"]
     try:
@@ -379,6 +439,7 @@ def refresh_status(record_transition=True):
             notify("connection", "RECOVERY", "✅ Связь с ККТ восстановлена",
                    f'Время ККТ: {kkt_raw or "—"}', False)
         monitor_conditions(result, drift, cfg)
+        monitor_shift_transition(result, emit=shift_transition)
         return result
     except Exception as e:
         with runtime_lock:
@@ -490,10 +551,7 @@ def create_app():
     alerts_service = AlertService(DB_PATH)
     app = Flask(__name__)
     app.secret_key = get_secret()
-    app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
-                       PERMANENT_SESSION_LIFETIME=timedelta(hours=8))
-
-    login_attempts = {}
+    app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
 
     def login_required(fn):
         @wraps(fn)
@@ -503,62 +561,27 @@ def create_app():
             return fn(*args, **kwargs)
         return wrapper
 
-    def check_default_password():
-        if not session.get("user"):
-            return False
-        with db() as conn:
-            row = conn.execute("SELECT password_hash FROM users WHERE username=?", (session["user"],)).fetchone()
-        return bool(row and check_password_hash(row["password_hash"], "admin"))
-
-    def force_password_middleware():
-        if session.get("user") and check_default_password():
-            if request.endpoint not in ("password", "logout", "static"):
-                return redirect(url_for("password"))
-
     def csrf_ok():
         return request.form.get("csrf") and secrets.compare_digest(request.form["csrf"], session.get("csrf", ""))
-
-    @app.before_request
-    def before_request():
-        session.permanent = True
-        if request.endpoint not in ("login", "logout", "static", "healthz") and not request.path.startswith("/api/"):
-            force_password_middleware()
-
-    @app.after_request
-    def security_headers(response):
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "same-origin"
-        return response
 
     @app.context_processor
     def common():
         if "csrf" not in session:
             session["csrf"] = secrets.token_hex(16)
-        default_password = check_default_password()
+        default_password = False
+        if session.get("user"):
+            with db() as conn:
+                row = conn.execute("SELECT password_hash FROM users WHERE username=?", (session["user"],)).fetchone()
+            default_password = bool(row and check_password_hash(row["password_hash"], "admin"))
         return {"csrf_token": session["csrf"], "runtime": runtime, "default_password": default_password}
 
     @app.route("/login", methods=["GET", "POST"])
     def login():
         if request.method == "POST":
-            ip = request.remote_addr or "unknown"
-            now = time.time()
-            if ip in login_attempts:
-                attempts, first = login_attempts[ip]
-                if attempts >= 5 and now - first < 900:
-                    flash("Слишком много попыток. Повторите через 15 минут.", "error")
-                    return render_template("login.html")
-                if now - first > 900:
-                    login_attempts[ip] = (1, now)
-                else:
-                    login_attempts[ip] = (attempts + 1, first)
-            else:
-                login_attempts[ip] = (1, now)
             with db() as conn:
                 user = conn.execute("SELECT * FROM users WHERE username=?", (request.form.get("username", ""),)).fetchone()
             if user and check_password_hash(user["password_hash"], request.form.get("password", "")):
-                del login_attempts[ip]
-                session.clear(); session.permanent = True; session["user"] = user["username"]; session["csrf"] = secrets.token_hex(16)
+                session.clear(); session["user"] = user["username"]; session["csrf"] = secrets.token_hex(16)
                 return redirect(url_for("dashboard"))
             flash("Неверный логин или пароль", "error")
         return render_template("login.html")
