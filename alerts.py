@@ -13,6 +13,26 @@ from urllib.request import Request, urlopen
 from alert_catalog import default_alert_rules, normalize_event_type
 
 
+def parse_telegram_command(text, chat_type, bot_username):
+    """Return (command, parts) only when this bot is the intended recipient."""
+    parts = (text or "").strip().split()
+    if not parts or not parts[0].startswith("/"):
+        return None, parts
+    token = parts[0]
+    if token.count("@") > 1:
+        return None, parts
+    if "@" in token:
+        command, target = token.split("@", 1)
+        expected = (bot_username or "").lstrip("@").casefold()
+        if not target or not expected or target.casefold() != expected:
+            return None, parts
+    else:
+        command = token
+        if chat_type in {"group", "supergroup"}:
+            return None, parts
+    return command.casefold(), parts
+
+
 class AlertService:
     def __init__(self, db_path):
         self.db_path = str(db_path)

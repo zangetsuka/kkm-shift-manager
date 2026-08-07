@@ -18,7 +18,9 @@ assert (root / 'alerts.py').exists()
 assert (root / 'alert_catalog.py').exists()
 assert 'alert_rules_json' in text
 assert '/help' in text
-assert 'if not cmd.startswith("/")' in text
+assert 'parse_telegram_command' in text
+assert 'telegram_bot_username' in text
+assert 'getMe' in text
 assert 'elif cmd == "/help"' in text
 assert 'monitor_shift_transition' in text
 assert 'shift_monitor_state' in text

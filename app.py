@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 
 from flask import Flask, Response, flash, jsonify, redirect, render_template, request, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
-from alerts import AlertService
+from alerts import AlertService, parse_telegram_command
 from alert_catalog import ALERT_CATALOG, default_alert_rules
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
@@ -276,6 +276,16 @@ def process_telegram_commands():
     if cfg.get("telegram_enabled") != "1" or cfg.get("telegram_commands") != "1" or not allowed:
         return
     try:
+        bot_username = runtime.get("telegram_bot_username")
+        if not bot_username:
+            try:
+                identity = AlertService.telegram_api(cfg["telegram_token"], "getMe") or {}
+                bot_username = identity.get("username", "")
+                if bot_username:
+                    runtime["telegram_bot_username"] = bot_username
+            except Exception as exc:
+                log.warning("telegram getMe: %s", exc)
+                bot_username = ""
         updates = alerts_service.get_updates(cfg, runtime.get("telegram_offset", 0))
         for update in updates:
             runtime["telegram_offset"] = max(runtime.get("telegram_offset", 0), int(update["update_id"]) + 1)
@@ -294,9 +304,9 @@ def process_telegram_commands():
                     alerts_service.answer_callback(cfg, callback["id"], "Отменено")
                 continue
             text = (message.get("text") or "").strip()
-            parts = text.split()
-            cmd = parts[0].split("@")[0].lower() if parts else ""
-            if not cmd.startswith("/"):
+            chat_type = (message.get("chat") or {}).get("type", "private")
+            cmd, parts = parse_telegram_command(text, chat_type, bot_username)
+            if not cmd:
                 continue
             data = runtime.get("data") or {}; info = data.get("Info") or {}
             state = {1: "закрыта", 2: "открыта", 3: "истекла"}.get(info.get("SessionState"), "неизвестно")
@@ -367,7 +377,8 @@ def process_telegram_commands():
                 keyboard = {"inline_keyboard": [[{"text": "Закрыть смену", "callback_data": "close_confirm"}, {"text": "Отмена", "callback_data": "close_cancel"}]]}
                 telegram_reply(cfg, chat_id, f"⚠️ Закрыть смену №{data.get('SessionNumber', '—')}?", keyboard)
             elif cmd == "/help":
-                telegram_reply(cfg, chat_id, "🤖 КОМАНДЫ\n\n/status — состояние ККТ\n/shift — кассовая смена\n/history — последние закрытия\n/schedule — расписание\n/alerts — настройки алертов\n/mute — тихий режим\n/close — закрыть смену\n/help — эта справка")
+                suffix = f"@{bot_username}" if chat_type in {"group", "supergroup"} and bot_username else ""
+                telegram_reply(cfg, chat_id, f"🤖 КОМАНДЫ\n\n/status{suffix} — состояние ККТ\n/shift{suffix} — кассовая смена\n/history{suffix} — история смен\n/schedule{suffix} — расписание\n/alerts{suffix} — настройки алертов\n/mute{suffix} — тихий режим\n/close{suffix} — закрыть смену\n/help{suffix} — эта справка")
             else:
                 continue
     except Exception as exc:
